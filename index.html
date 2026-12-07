@@ -1,0 +1,258 @@
+<!doctype html>
+<html lang="cs">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Lodě / Морской бой</title>
+<style>
+:root{--bg:#0d1b2a;--panel:#1b2d44;--cell:#22405f;--line:#3d6088;--text:#eef4fb;--ship:#9fb4c9;--hit:#e5484d;--acc:#f5b82e}
+*{box-sizing:border-box;-webkit-tap-highlight-color:transparent}
+body{margin:0;background:var(--bg);color:var(--text);font:16px system-ui,sans-serif;text-align:center}
+main{max-width:420px;margin:auto;padding:12px 16px 32px}
+h1{font-size:24px;margin:8px 0}
+button,input,select{font:inherit;border-radius:10px;border:1px solid var(--line);background:var(--panel);color:var(--text);padding:11px 16px}
+button.main{background:var(--acc);border-color:var(--acc);color:#14202e;font-weight:700}
+button:disabled{opacity:.5}
+.row{display:flex;gap:8px;justify-content:center;flex-wrap:wrap;margin:12px 0}
+#code{width:150px;text-transform:uppercase;text-align:center;letter-spacing:3px}
+.big{font-size:34px;font-weight:800;letter-spacing:6px;color:var(--acc);user-select:all}
+.grid{display:grid;grid-template-columns:18px repeat(10,1fr);gap:2px;margin:6px auto 12px;width:100%}
+.grid span{font-size:11px;opacity:.6;align-self:center}
+.cell{aspect-ratio:1;background:var(--cell);border:0;border-radius:3px;padding:0;min-width:0;color:#fff;font-size:15px;line-height:1}
+.cell.ship{background:var(--ship);color:#14202e}
+.cell.sel{background:var(--acc)}
+.cell.hit{background:var(--hit)}
+.cell.sunk{background:#7a1f24}
+.cell.miss::after{content:"•";opacity:.7}
+.cell.last{outline:2px solid var(--acc)}
+.small{max-width:240px}
+#status{font-weight:700;min-height:24px;margin:8px 0}
+#net,.hint{font-size:13px;opacity:.7}
+</style>
+</head>
+<body>
+<main>
+<div class="row" style="justify-content:flex-end;margin:0"><select id="lang"><option value="cs">Čeština</option><option value="ru">Русский</option></select></div>
+<h1 id="title"></h1>
+<div id="app"></div>
+<p id="net"></p>
+</main>
+<script>
+const T={
+cs:{title:"Námořní bitva",create:"Vytvořit hru",join:"Připojit se",code:"KÓD",or:"nebo zadej kód od soupeře",share:"Sdílet odkaz",copied:"Odkaz zkopírován",your:"Kód hry",random:"Rozmístit náhodně",ready:"Jsem připraven",hint:"Klepni na loď a pak na nové pole. Dalším klepnutím na vybranou loď ji otočíš.",bad:"Sem loď nejde dát",waitJoin:"Čekám na soupeře…",waitHost:"Hledám hru… zkontroluj kód",waitReady:"Soupeř rozmisťuje lodě…",joined:"Soupeř je připojen",turn:"Jsi na řadě – střílej!",their:"Střílí soupeř…",wait:"Čekám na odpověď…",win:"Vyhrál jsi! 🎉",lose:"Prohrál jsi",enemy:"Soupeřovo moře",mine:"Tvoje lodě",again:"Hrát znovu",againWait:"Čekám na soupeře…",leave:"Opustit hru",sure:"Opravdu opustit hru?",full:"Tato hra už je obsazená",on:"Připojeno",off:"Připojuji…",away:"Soupeř je momentálně offline",invalid:"Neplatný kód"},
+ru:{title:"Морской бой",create:"Создать игру",join:"Войти",code:"КОД",or:"или введи код соперника",share:"Отправить ссылку",copied:"Ссылка скопирована",your:"Код игры",random:"Расставить случайно",ready:"Я готов",hint:"Нажми на корабль, потом на новую клетку. Повторное нажатие на выбранный корабль поворачивает его.",bad:"Сюда корабль не помещается",waitJoin:"Жду соперника…",waitHost:"Ищу игру… проверь код",waitReady:"Соперник расставляет корабли…",joined:"Соперник подключился",turn:"Твой ход — стреляй!",their:"Стреляет соперник…",wait:"Жду ответ…",win:"Победа! 🎉",lose:"Поражение",enemy:"Море соперника",mine:"Твои корабли",again:"Играть ещё",againWait:"Жду соперника…",leave:"Выйти из игры",sure:"Точно выйти из игры?",full:"Эта игра уже занята",on:"Подключено",off:"Подключаюсь…",away:"Соперник сейчас не в сети",invalid:"Неверный код"}};
+const BROKERS=["wss://broker.emqx.io:8084/mqtt","wss://broker.hivemq.com:8884/mqtt"];
+const FLEET=[4,3,3,2,2,2,1,1,1,1],ABC="ABCDEFGHJKMNPQRSTUVWXYZ23456789";
+const $=id=>document.getElementById(id);
+const store={get(k){try{return JSON.parse(localStorage.getItem(k))}catch(e){return null}},set(k,v){try{localStorage.setItem(k,JSON.stringify(v))}catch(e){}}};
+let lang=store.get("lang")||(/^(ru|uk)/.test(navigator.language)?"ru":"cs");
+const t=k=>T[lang][k];
+let G=null,peer=null,peerSeen=0,ws=null,online=false,sel=null,note="",timers=[];
+
+/* ---------- ships ---------- */
+const cellsOf=s=>Array.from({length:s.n},(_,i)=>(s.y+(s.v?i:0))*10+s.x+(s.v?0:i));
+function fits(s,others){
+  if(s.x<0||s.y<0||s.x+(s.v?1:s.n)>10||s.y+(s.v?s.n:1)>10)return false;
+  const taken=new Set(others.flatMap(cellsOf));
+  return cellsOf(s).every(c=>around(c).every(a=>!taken.has(a)));
+}
+function around(c){const r=[],x=c%10,y=c/10|0;for(let dy=-1;dy<2;dy++)for(let dx=-1;dx<2;dx++){const a=x+dx,b=y+dy;if(a>=0&&a<10&&b>=0&&b<10)r.push(b*10+a)}return r}
+function randomFleet(){
+  for(;;){
+    const out=[];
+    for(const n of FLEET)for(let i=0;i<300;i++){
+      const s={n,x:Math.random()*10|0,y:Math.random()*10|0,v:Math.random()<.5};
+      if(fits(s,out)){out.push(s);break}
+    }
+    if(out.length===FLEET.length)return out;
+  }
+}
+
+/* ---------- game state (all derived from two lists of shots) ---------- */
+function answer(shots){
+  const hit=new Set();
+  return shots.map(c=>{
+    const s=G.ships.find(s=>cellsOf(s).includes(c));
+    if(!s)return{r:0};
+    hit.add(c);
+    const cs=cellsOf(s);
+    return cs.every(x=>hit.has(x))?{r:2,s:cs}:{r:1};
+  });
+}
+const theirShots=()=>peer&&peer.round===G.round?peer.shots:[];
+const theirAnswers=()=>peer&&peer.round===G.round?peer.res:[];
+function view(){
+  const mineRes=answer(theirShots()),res=theirAnswers();
+  const lost=mineRes.filter(a=>a.r).length===20;
+  const won=G.shots.length>0&&res.slice(0,G.shots.length).filter(a=>a.r).length===20;
+  const miss=a=>a.filter(x=>!x.r).length;
+  const waiting=res.length<G.shots.length;
+  const turnRole=miss(res.slice(0,G.shots.length))===miss(mineRes)?"h":"g";
+  const playing=G.ready&&peer&&peer.ready&&peer.round===G.round;
+  return{mineRes,res,lost,won,waiting,playing,over:lost||won,myTurn:playing&&!lost&&!won&&!waiting&&turnRole===G.role};
+}
+
+/* ---------- minimal MQTT 3.1.1 over WebSocket ---------- */
+const enc=new TextEncoder(),dec=new TextDecoder();
+const str=s=>{const b=enc.encode(s);return[b.length>>8,b.length&255,...b]};
+function packet(head,body){const len=[];let n=body.length;do{let d=n%128;n=n/128|0;len.push(n?d|128:d)}while(n);return new Uint8Array([head,...len,...body])}
+const topic=r=>"lode-v1/"+G.code+"/"+r;
+function connect(){
+  disconnect();
+  const sock=ws=new WebSocket(BROKERS[+G.code[0]-1],"mqtt");
+  sock.binaryType="arraybuffer";
+  let buf=[],lastIn=Date.now();
+  sock.onopen=()=>sock.send(packet(0x10,[...str("MQTT"),4,2,0,30,...str("l"+G.pid+Math.random().toString(36).slice(2,6))]));
+  sock.onmessage=e=>{
+    lastIn=Date.now();
+    for(const b of new Uint8Array(e.data))buf.push(b);
+    for(;;){
+      let len=0,mul=1,i=1,d;
+      do{if(i>=buf.length)return;d=buf[i++];len+=(d&127)*mul;mul*=128}while(d&128);
+      if(buf.length<i+len)return;
+      const head=buf[0],body=buf.slice(i,i+len);buf=buf.slice(i+len);
+      if(head>>4===2){online=true;sock.send(packet(0x82,[0,1,...str(topic(G.role==="h"?"g":"h")),0]));publish();render()}
+      if(head>>4===3){const n=body[0]*256+body[1];receive(dec.decode(new Uint8Array(body.slice(2+n))))}
+    }
+  };
+  sock.onclose=()=>{if(sock!==ws)return;online=false;render();timers.push(setTimeout(connect,2000))};
+  timers.push(setInterval(()=>{
+    if(Date.now()-lastIn>45000){sock.close();return}
+    if(online&&sock.readyState===1){sock.send(new Uint8Array([0xC0,0]));publish()}
+    render();
+  },4000));
+}
+function disconnect(){timers.forEach(x=>{clearTimeout(x);clearInterval(x)});timers=[];online=false;if(ws){const o=ws;ws=null;o.close()}}
+function publish(){
+  if(!G||!online||ws.readyState!==1||G.full)return;
+  const v=view();
+  const m={pid:G.pid,to:G.opp,round:G.round,ready:G.ready,shots:G.shots,res:v.mineRes,again:G.again,ships:v.over?G.ships:null,ts:Date.now()};
+  ws.send(packet(0x31,[...str(topic(G.role)),...enc.encode(JSON.stringify(m))])); // retained
+}
+function valid(m){
+  const cell=c=>Number.isInteger(c)&&c>=0&&c<100;
+  return m&&typeof m.pid==="string"&&Number.isInteger(m.round)&&Array.isArray(m.shots)&&m.shots.every(cell)&&Array.isArray(m.res)&&m.res.every(a=>a&&[0,1,2].includes(a.r)&&(a.r!==2||Array.isArray(a.s)&&a.s.every(cell)))&&(!m.ships||Array.isArray(m.ships)&&m.ships.length<=10&&m.ships.every(s=>s&&FLEET.includes(s.n)&&cell(s.x)&&cell(s.y)));
+}
+function receive(text){
+  let m;try{m=JSON.parse(text)}catch(e){return}
+  if(!G||!valid(m))return;
+  if(G.role==="g"&&m.to&&m.to!==G.pid){G.full=true;render();return}
+  if(G.opp&&m.pid!==G.opp)return;
+  const first=!G.opp;G.opp=m.pid;
+  const before=JSON.stringify(peer&&{...peer,ts:0});
+  if(!peer||m.ts>=peer.ts)peer=m;
+  if(Date.now()-m.ts<15000||before!=="null")peerSeen=Date.now();
+  if(peer.round>G.round)newRound(peer.round);
+  else if(G.again&&peer.again&&peer.round===G.round)newRound(G.round+1);
+  save();
+  if(first||before!==JSON.stringify({...peer,ts:0})){publish();render()}
+}
+function newRound(n){Object.assign(G,{round:n,ready:false,shots:[],again:false,ships:randomFleet()});sel=null}
+function save(){if(G&&!G.full){store.set("lode-"+G.code,{...G,peer});}}
+function changed(){note="";save();publish();render()}
+
+/* ---------- screens ---------- */
+function start(code,role){
+  const old=store.get("lode-"+code);
+  peer=old?old.peer:null;peerSeen=0;sel=null;note="";
+  G=old||{code,role,pid:Math.random().toString(36).slice(2,10),opp:null,round:1,ready:false,shots:[],again:false,ships:randomFleet()};
+  delete G.peer;
+  history.replaceState(null,"","#"+code);
+  save();connect();render();
+}
+function leave(){disconnect();G=peer=null;history.replaceState(null,"",location.pathname+location.search);render()}
+const normal=s=>s.trim().toUpperCase();
+const okCode=c=>/^[12][A-Z2-9]{4}$/.test(c);
+async function create(btn){
+  btn.disabled=true;$("net").textContent=t("off");
+  let n=0;
+  for(let i=0;i<BROKERS.length;i++){
+    const ok=await new Promise(res=>{const s=new WebSocket(BROKERS[i],"mqtt");const done=v=>{clearTimeout(to);s.close();res(v)};const to=setTimeout(()=>done(false),4000);s.onopen=()=>done(true);s.onerror=()=>done(false)});
+    if(ok){n=i;break}
+  }
+  start((n+1)+Array.from({length:4},()=>ABC[Math.random()*ABC.length|0]).join(""),"h");
+}
+async function share(){
+  const url=location.href;
+  try{if(navigator.share)await navigator.share({title:t("title"),text:t("your")+": "+G.code,url});else{await navigator.clipboard.writeText(url);note=t("copied");render()}}catch(e){}
+}
+
+function el(tag,props,...kids){const e=Object.assign(document.createElement(tag),props);e.append(...kids);return e}
+const button=(text,fn,cls="")=>el("button",{textContent:text,onclick:e=>fn(e.target),className:cls});
+function board(paint,click,small){
+  const g=el("div",{className:"grid"+(small?" small":"")},el("span",{}));
+  for(let x=0;x<10;x++)g.append(el("span",{textContent:"ABCDEFGHIJ"[x]}));
+  for(let c=0;c<100;c++){
+    if(c%10===0)g.append(el("span",{textContent:c/10+1}));
+    const b=el("button",{className:"cell "+paint(c),ariaLabel:"ABCDEFGHIJ"[c%10]+((c/10|0)+1)});
+    if(click)b.onclick=()=>click(c);
+    g.append(b);
+  }
+  return g;
+}
+function place(c){
+  const i=G.ships.findIndex(s=>cellsOf(s).includes(c));
+  note="";
+  if(i>=0&&i!==sel){sel=i;return render()}
+  if(sel===null)return;
+  const s=G.ships[sel],others=G.ships.filter((_,j)=>j!==sel);
+  const next=i===sel?{...s,v:!s.v}:{...s,x:c%10,y:c/10|0};
+  // when rotating near an edge, shift the ship back inside the board
+  if(i===sel){next.x=Math.min(next.x,10-(next.v?1:next.n));next.y=Math.min(next.y,10-(next.v?next.n:1))}
+  if(fits(next,others)){G.ships[sel]=next;save()}else note=t("bad");
+  render();
+}
+function fire(c){
+  if(!view().myTurn||G.shots.includes(c))return;
+  G.shots.push(c);navigator.vibrate&&navigator.vibrate(30);changed();
+}
+function render(){
+  document.documentElement.lang=lang;$("lang").value=lang;$("title").textContent=t("title");
+  const app=$("app");
+  if(!G){
+    $("net").textContent="";
+    if($("code"))return;
+    const input=el("input",{id:"code",placeholder:t("code"),maxLength:5,autocomplete:"off",autocapitalize:"characters"});
+    const msg=el("p",{className:"hint"});
+    const join=()=>{const c=normal(input.value);if(okCode(c))start(c,"g");else msg.textContent=t("invalid")};
+    input.onkeydown=e=>{if(e.key==="Enter")join()};
+    app.replaceChildren(el("div",{className:"row"},button(t("create"),create,"main")),el("p",{textContent:t("or")}),el("div",{className:"row"},input,button(t("join"),join)),msg);
+    return;
+  }
+  $("net").textContent=!online?t("off"):peer&&Date.now()-peerSeen>15000?t("away"):t("on");
+  const quit=button(t("leave"),()=>{if(confirm(t("sure")))leave()});
+  if(G.full)return app.replaceChildren(el("p",{textContent:t("full")}),button(t("leave"),leave));
+  const v=view(),status=el("div",{id:"status"}),out=[el("div",{className:"hint",textContent:t("your")}),el("div",{className:"big",textContent:G.code}),status];
+  if(!v.playing){
+    status.textContent=!peer?t(G.role==="h"?"waitJoin":"waitHost"):G.ready?t("waitReady"):t("joined");
+    if(!peer&&G.role==="h")out.push(el("div",{className:"row"},button(t("share"),share)));
+    out.push(board(c=>{const i=G.ships.findIndex(s=>cellsOf(s).includes(c));return i<0?"":i===sel?"sel":"ship"},G.ready?null:place));
+    if(!G.ready)out.push(el("p",{className:"hint",textContent:t("hint")}),el("div",{className:"row"},button(t("random"),()=>{G.ships=randomFleet();sel=null;changed()}),button(t("ready"),()=>{G.ready=true;sel=null;changed()},"main")));
+  }else{
+    status.textContent=v.won?t("win"):v.lost?t("lose"):v.waiting?t("wait"):v.myTurn?t("turn"):t("their");
+    const shown=(shots,res,c)=>{
+      if(res.some((a,i)=>i<shots.length&&a.r===2&&a.s.includes(c)))return"hit sunk";
+      const i=shots.indexOf(c);if(i<0||!res[i])return"";
+      return(res[i].r?"hit":"miss")+(i===shots.length-1?" last":"");
+    };
+    const reveal=v.over&&peer.ships?new Set(peer.ships.flatMap(cellsOf)):new Set();
+    out.push(el("div",{textContent:t("enemy")}),board(c=>shown(G.shots,v.res,c)||(reveal.has(c)?"ship":""),fire));
+    const own=new Set(G.ships.flatMap(cellsOf));
+    out.push(el("div",{textContent:t("mine")}),board(c=>shown(theirShots(),v.mineRes,c)||(own.has(c)?"ship":""),null,true));
+    if(v.over){const b=button(G.again?t("againWait"):t("again"),()=>{G.again=true;if(peer.again)newRound(G.round+1);changed()},"main");b.disabled=G.again;out.push(el("div",{className:"row"},b))}
+  }
+  if(note)out.push(el("p",{textContent:note}));
+  out.push(el("div",{className:"row"},quit));
+  app.replaceChildren(...out);
+}
+$("lang").onchange=e=>{lang=e.target.value;store.set("lang",lang);$("app").replaceChildren();render()};
+document.addEventListener("visibilitychange",()=>{if(!document.hidden&&G&&!G.full)connect()});
+function fromHash(){
+  const c=normal(location.hash.slice(1));
+  if(okCode(c)&&(!G||G.code!==c))start(c,"g");else render();
+}
+addEventListener("hashchange",fromHash);
+fromHash();
+</script>
+</body>
+</html>
